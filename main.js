@@ -1,12 +1,16 @@
+import { watchVoice, unwatchVoice } from "./voice.js";
+import { configureRelay, signalPair, adaptVideo, measureLink } from "./rtc.js";
 // initial the firebase and firestore database
+import { initializeAuth, inMemoryPersistence, signInAnonymously } from "firebase/auth";
 import { initializeApp } from "firebase/app";
 import {
   getFirestore,
   collection,
   doc,
-  addDoc,
   setDoc,
-  getDoc,
+  FieldPath,
+  deleteField,
+  runTransaction,
   updateDoc,
   deleteDoc,
   onSnapshot,
@@ -28,6 +32,8 @@ const firebaseConfig = {
 // connect to the firebaseconfig and get the database from firestore
 const app = initializeApp(firebaseConfig);
 const firestore = getFirestore(app);
+// Isolate guest identities across tabs. The SDK renews tokens while the page is open.
+const auth = initializeAuth(app, { persistence: inMemoryPersistence });
 
 // Hard cap on participants in a single call (drives the 1x1 -> 3x3 grid).
 const MAX_PEERS = 9;
@@ -40,11 +46,11 @@ const servers = {
       urls: ["stun:stun1.l.google.com:19302", "stun:stun2.l.google.com:19302"],
     },
   ],
-  iceCandidatePoolSize: 10,
+  bundlePolicy: "max-bundle",
 };
 
 // A unique Variable for the user and coonect between each other inside a room
-const myPeerId = crypto.randomUUID();
+let myPeerId = crypto.randomUUID();
 
 // A variable for connect to html id
 const webcamButton = document.getElementById("webcamButton");
@@ -64,17 +70,75 @@ const toastContainer = document.getElementById("toastContainer");
 const helpButton = document.getElementById("helpButton");
 const helpModal = document.getElementById("helpModal");
 
-// Dict for tarcking the user count and for labeling
-const peerNumbers = new Map();
-let nextPeerNumber = 2; // "User 1" is always local
+const displayName = document.getElementById("displayName");
+const elapsed = document.getElementById("elapsed");
+let callClock;
+let linkTimer;
+const linkLabels = {
+  pending: "Menghubungkan…", good: "Koneksi baik",
+  fair: "Koneksi kurang stabil", poor: "Koneksi buruk", retry: "Menyambungkan kembali…",
+};
 
-// to update the peerNumbers dict and return the peer id value
-function getPeerNumber(peerId) {
-  if (peerId === myPeerId) return 1;
-  if (!peerNumbers.has(peerId)) {
-    peerNumbers.set(peerId, nextPeerNumber++);
+function setQuality(tile, quality) {
+  const badge = tile?.querySelector(".quality");
+  if (!badge) return;
+  badge.dataset.level = quality;
+  badge.title = linkLabels[quality];
+  badge.setAttribute("aria-label", badge.title);
+}
+
+async function checkLink(entry) {
+  if (entry.measuring) return;
+  entry.measuring = true;
+  try {
+    const quality = await measureLink(entry);
+    setQuality(entry.tileEl, ["failed", "disconnected"].includes(entry.state) ? "retry" : quality);
+    await adaptVideo(entry, peers.size + 1, !!screenStream);
+  } catch {
+    setQuality(entry.tileEl, "pending");
+  } finally {
+    entry.measuring = false;
   }
-  return peerNumbers.get(peerId);
+}
+
+function startCallDisplay() {
+  const start = performance.now();
+  const tick = () => {
+    const seconds = Math.floor((performance.now() - start) / 1000);
+    const parts = [Math.floor(seconds / 60) % 60, seconds % 60];
+    if (seconds >= 3600) parts.unshift(Math.floor(seconds / 3600));
+    elapsed.textContent = parts.map(n => String(n).padStart(2, "0")).join(":");
+  };
+  tick();
+  elapsed.hidden = false;
+  callClock = setInterval(tick, 1000);
+  linkTimer = setInterval(() => peers.forEach(checkLink), 3000);
+}
+
+function setIdentity(tile, name) {
+  const local = tile.dataset.peerId === myPeerId;
+  const clean = typeof name === "string" ? name.trim().slice(0, 28) : "";
+  const label = clean ? clean + (local ? " (Anda)" : "") : tile.dataset.fallback;
+  tile.setAttribute("aria-label", label);
+  const caption = tile.querySelector(".person-name");
+  caption.title = caption.textContent = label;
+  const words = clean.split(/\s+/);
+  tile.querySelector(".avatar").textContent = clean
+    ? [words[0], ...(words.length > 1 ? [words.at(-1)] : [])].map(w => Array.from(w)[0]).join("").toUpperCase()
+    : tile.dataset.initials;
+}
+
+displayName.addEventListener("input", () => {
+  if (localTile) setIdentity(localTile, displayName.value);
+});
+
+function syncPeerTile(entry, data) {
+  const tile = entry.tileEl;
+  setIdentity(tile, data.displayName);
+  setTileMicState(tile, data.micEnabled !== false);
+  setTileScreenShareState(tile, !!data.sharingScreen, !!data.sharingScreenAudio);
+  setTileStreamVisible(tile, entry.stream.getVideoTracks().length > 0 &&
+    (data.camEnabled !== false || !!data.sharingScreen));
 }
 
 // remove all focused on participoant tile and add only one focus on the grid and tile  
@@ -143,10 +207,7 @@ function isDisplayCaptureSupported() {
 // catch any error past .catch() by access tab browser in the background
 window.addEventListener("unhandledrejection", (event) => {
   console.error("Unhandled error:", event.reason);
-  const message =
-    (event.reason && (event.reason.message || event.reason.name)) ||
-    "Something unexpected went wrong.";
-  showToast(message);
+  showToast("Terjadi kesalahan. Silakan coba lagi.");
 });
 
 // a function to decide duration of the intro and remove it after run once
@@ -195,9 +256,8 @@ let screenStream = null;
 let micEnabled = true;
 let camEnabled = true;
 let inCall = false;
-let roomId = null;
+let sessionId;
 let roomRef = null;
-let peersColRef = null;
 let unsubPeers = null;
 let localTile = null;
 let nextTileNumber = 2; // "User 1" is always the local tile
@@ -205,11 +265,10 @@ let currentFacingMode = 'user';
 
 // remotePeerId -> { pc, stream, tileEl, unsubs: [], pendingCandidates: [] }
 const peers = new Map();
-const PRESENCE_HEARTBEAT_MS = 5000;
-const PRESENCE_TIMEOUT_MS = 15000;
+const PRESENCE_HEARTBEAT_MS = 10000;
+const PRESENCE_TIMEOUT_MS = 45000;
 
 let presenceHeartbeatTimer = null;
-let presenceCleanupTimer = null;
 
 callButton.disabled = true;
 answerButton.disabled = true;
@@ -284,7 +343,7 @@ function startBackgroundAudioKeepAlive() {
     if ("mediaSession" in navigator) {
       try {
         navigator.mediaSession.metadata = new MediaMetadata({
-          title: "ZOOM KW — call in progress",
+          title: "ZOOM KW — panggilan berlangsung",
         });
         navigator.mediaSession.playbackState = "playing";
         navigator.mediaSession.setActionHandler("play", () => {});
@@ -328,6 +387,7 @@ document.addEventListener("visibilitychange", async () => {
   }
 });
 
+let mixedTrack = null;
 let screenAudioMixCtx = null;
 
 function mixAudioStreams(micStream, screenAudioTrack) {
@@ -350,7 +410,8 @@ function mixAudioStreams(micStream, screenAudioTrack) {
   }
 
   // Return the newly combined audio track
-  return destination.stream.getAudioTracks()[0];
+  mixedTrack = destination.stream.getAudioTracks()[0];
+  return mixedTrack;
 }
 
 // Plugging/unplugging a headset, dongle, or Bluetooth device can make the
@@ -365,7 +426,7 @@ function attachMicRecovery(track) {
     if (!localStream || !inCall) return; // call already ended - nothing to recover
 
     console.warn("Mic track ended (likely a device change) - reconnecting.");
-    showToast("Microphone device changed - reconnecting your mic...", "info");
+    showToast("Menyambungkan mikrofon baru…", "info");
 
     try {
       const freshStream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -377,6 +438,7 @@ function attachMicRecovery(track) {
         localStream.removeTrack(track);
       }
       localStream.addTrack(freshTrack);
+      watchVoice(localTile, getAudioMixContext(), localStream);
       attachMicRecovery(freshTrack); // re-arm in case the device changes again
 
       // If a screen share with system audio is active, the outgoing audio
@@ -398,7 +460,7 @@ function attachMicRecovery(track) {
     } catch (err) {
       console.error("Failed to reconnect microphone:", err);
       showToast(
-        "Lost microphone access after a device change - check your audio settings.",
+        "Mikrofon terputus. Periksa pengaturan audio Anda.",
         "error"
       );
     }
@@ -425,10 +487,10 @@ function updateParticipantCount() {
   }
 
   if (!inCall) {
-    activeUser.textContent = "Belum dimulai · 0 peserta";
+    activeUser.textContent = `Belum dimulai · 0/${MAX_PEERS} peserta`;
     liveDot.classList.remove("live");
   } else {
-    activeUser.textContent = `Berlangsung · ${total} peserta`;
+    activeUser.textContent = `Berlangsung · ${total}/${MAX_PEERS} peserta`;
     liveDot.classList.add("live");
   }
 }
@@ -436,13 +498,16 @@ function updateParticipantCount() {
 function setTileMicState(tileEl, enabled) {
   if (!tileEl) return;
   const icon = tileEl.querySelector(".mic-icon");
+  icon.classList.toggle("fa-microphone-slash", !enabled);
+  icon.classList.toggle("fa-microphone", enabled);
+  icon.title = enabled ? "Mikrofon aktif" : "Mikrofon nonaktif";
   icon.classList.toggle("muted", !enabled);
   icon.classList.toggle("active", enabled);
 }
 
 // Tracks whether a tile's participant is currently sharing their screen,
 // and specifically whether that share includes system/tab audio - the menu
-// only offers a "Screen share volume" slider when the latter is true (that's
+// only offers a "Volume layar" slider when the latter is true (that's
 // the only time a remote tile's incoming audio track is actually screen
 // audio rather than their mic - see sharescreenButton below).
 function setTileScreenShareState(tileEl, sharingScreen, sharingScreenAudio) {
@@ -524,18 +589,18 @@ function applyZoomLevel(tile, video, index) {
 
 function zoomButtonLabel(level) {
   return level === 1.25
-    ? "Zoomed 1.25x — tap to change"
+    ? "Perbesaran 1,25×, ketuk untuk mengubah"
     : level === "contain"
-      ? "Fit video — tap to change"
-      : "Zoom video";
+      ? "Video utuh, ketuk untuk mengubah"
+      : "Perbesar video";
 }
 
 function attachZoomControl(tile, video) {
   const zoomBtn = document.createElement("button");
   zoomBtn.type = "button";
   zoomBtn.className = "zoom-btn";
-  zoomBtn.title = "Zoom video";
-  zoomBtn.setAttribute("aria-label", "Zoom this camera or screen share");
+  zoomBtn.title = "Perbesar video";
+  zoomBtn.setAttribute("aria-label", "Perbesar video atau tampilan layar");
   zoomBtn.innerHTML = '<i class="fa-solid fa-magnifying-glass"></i>';
 
   zoomBtn.addEventListener("click", (event) => {
@@ -576,7 +641,7 @@ function getAudioMixContext() {
 }
 
 // Chains two gain stages per remote tile: a general "Volume" control, and a
-// second "Screen share volume" stage that only shows up in the UI while
+// second "Volume layar" stage that only shows up in the UI while
 // that participant is sharing their screen (see sharescreenButton below for
 // why a single incoming audio track can represent either mic or screen
 // audio, but never both at once).
@@ -593,6 +658,7 @@ function ensureTileAudioGraph(tile, stream) {
     screenGain.gain.value = 1;
     source.connect(volumeGain).connect(screenGain).connect(ctx.destination);
 
+    watchVoice(tile, ctx, stream);
     const entry = { source, volumeGain, screenGain };
     tileAudioGains.set(tile, entry);
     return entry;
@@ -629,8 +695,8 @@ function attachMenuButton(tile, video) {
   const menuBtn = document.createElement("button");
   menuBtn.type = "button";
   menuBtn.className = "tile-menu-btn";
-  menuBtn.title = "Size & volume";
-  menuBtn.setAttribute("aria-label", "Open size and volume options for this tile");
+  menuBtn.title = "Ukuran dan volume";
+  menuBtn.setAttribute("aria-label", "Atur ukuran dan volume");
   menuBtn.innerHTML = '<i class="fa-solid fa-ellipsis"></i>';
 
   menuBtn.addEventListener("click", (event) => {
@@ -653,11 +719,11 @@ function ensureTileMenu() {
   tileMenuEl.hidden = true;
   tileMenuEl.innerHTML = `
     <div class="tile-menu-row">
-      <label for="tileMenuSize">Size</label>
+      <label for="tileMenuSize">Ukuran</label>
       <select id="tileMenuSize" class="tile-menu-size">
         <option value="0">1x</option>
-        <option value="1">1.25x</option>
-        <option value="2">Fit (contain)</option>
+        <option value="1">1,25×</option>
+        <option value="2">Tampilkan utuh</option>
       </select>
     </div>
     <div class="tile-menu-row tile-menu-volume-row">
@@ -665,7 +731,7 @@ function ensureTileMenu() {
       <input id="tileMenuVolume" class="tile-menu-volume" type="range" min="0" max="200" step="5" value="100" />
     </div>
     <div class="tile-menu-row tile-menu-screenvolume-row" hidden>
-      <label for="tileMenuScreenVolume">Screen share volume <span class="tile-menu-value">100%</span></label>
+      <label for="tileMenuScreenVolume">Volume layar <span class="tile-menu-value">100%</span></label>
       <input id="tileMenuScreenVolume" class="tile-menu-screenvolume" type="range" min="0" max="200" step="5" value="100" />
     </div>
   `;
@@ -795,7 +861,7 @@ function syncTileMenuSize(tile) {
 }
 
 // Called when a remote peer's screenSharing state changes, so an already
-// open menu updates live instead of showing a stale "Screen share volume"
+// open menu updates live instead of showing a stale "Volume layar"
 // row.
 function refreshTileMenuIfOpen(tile) {
   if (!tileMenuEl || tileMenuEl.hidden || tileMenuTargetTile !== tile) return;
@@ -806,7 +872,7 @@ function refreshTileMenuIfOpen(tile) {
 }
 
 function createTile(peerId, { isLocal }) {
-  const label = isLocal ? "You" : `User ${nextTileNumber}`;
+  const label = isLocal ? "Anda" : `Peserta ${nextTileNumber}`;
   if (!isLocal) nextTileNumber += 1;
 
   const tile = document.createElement("div");
@@ -846,7 +912,7 @@ function createTile(peerId, { isLocal }) {
 
   const avatar = document.createElement("div");
   avatar.className = "avatar" + (isLocal ? " local" : "");
-  avatar.textContent = isLocal ? "U1" : `U${nextTileNumber - 1}`;
+
 
   const tag = document.createElement("div");
   tag.className = "tile-tag";
@@ -856,13 +922,28 @@ function createTile(peerId, { isLocal }) {
 
   const shareIcon = document.createElement("i");
   shareIcon.className = "share-icon fa-solid fa-display";
-  shareIcon.title = "Sharing screen";
+  shareIcon.title = "Berbagi layar";
 
   const nameSpan = document.createElement("span");
-  nameSpan.textContent = label;
 
+
+  nameSpan.className = "person-name";
+  if (!isLocal) {
+    const quality = document.createElement("i");
+    quality.className = "quality";
+    quality.setAttribute("role", "img");
+    tag.append(quality);
+  }
   tag.append(micIcon, shareIcon, nameSpan);
   tile.append(video, avatar, tag);
+  tile.dataset.fallback = label;
+  tile.dataset.initials = isLocal ? "A" : "P" + (nextTileNumber - 1);
+  const used = new Set([...callGrid.children].map(t => t.dataset.color));
+  const palette = ["158", "213", "32", "268", "347", "185", "62", "310", "103"];
+  tile.dataset.color = palette.find(h => !used.has(h)) ?? palette[0];
+  avatar.style.setProperty("--hue", tile.dataset.color);
+  setIdentity(tile, isLocal ? displayName.value : "");
+  setQuality(tile, "pending");
 
   // Zoom (right) and the "..." options menu (left) are local view controls
   // only - offered on every tile, yours and everyone else's, since neither
@@ -880,62 +961,49 @@ function removeTile(tileEl) {
   if (!tileEl) return;
   clearFocusIfNeeded(tileEl);
   if (tileMenuTargetTile === tileEl) closeTileMenu();
+  unwatchVoice(tileEl);
   teardownTileAudioGraph(tileEl);
   if (tileEl.parentElement) tileEl.remove();
   updateParticipantCount();
 }
 
-function pairId(a, b) {
-  return [a, b].sort().join("_");
+function pairRef(remoteId, remoteSession) {
+  const [first, second] = [myPeerId, remoteId].sort();
+  const sessions = first === myPeerId ? [sessionId, remoteSession] : [remoteSession, sessionId];
+  return doc(roomRef, "links", first, "to", second, "sessions", sessions.join("_"));
 }
 
 /* =========================================================================
    3. Signaling / WebRTC (with error handling instead of silent failure)
    ========================================================================= */
 
-// ICE candidates can arrive over Firestore before the remote SDP has been
-// applied. Queue them per-peer and flush once setRemoteDescription resolves.
-async function addIceCandidateSafe(peerEntry, candidateData) {
-  const { pc } = peerEntry;
-  if (pc.remoteDescription && pc.remoteDescription.type) {
-    try {
-      await pc.addIceCandidate(new RTCIceCandidate(candidateData));
-    } catch (err) {
-      console.error("Failed to add ICE candidate:", err);
-      showToast("Connection hiccup with a participant - retrying.");
-    }
-  } else {
-    peerEntry.pendingCandidates.push(candidateData);
-  }
+function updateVideoLimits() {
+  for (const entry of peers.values()) adaptVideo(entry, peers.size + 1, !!screenStream);
 }
 
-async function flushPendingCandidates(peerEntry) {
-  const queued = peerEntry.pendingCandidates.splice(0);
-  for (const candidateData of queued) {
-    try {
-      await peerEntry.pc.addIceCandidate(new RTCIceCandidate(candidateData));
-    } catch (err) {
-      console.error("Failed to add queued ICE candidate:", err);
-    }
-  }
-}
-
-async function connectToPeer(remoteId) {
+function connectToPeer(remoteId, data) {
   if (peers.has(remoteId)) return;
-  if (participantTotal() >= MAX_PEERS) return; // room is full
+  if (peers.size >= MAX_PEERS - 1) return;
 
   const pc = new RTCPeerConnection(servers);
   const peerEntry = {
     pc,
     stream: new MediaStream(),
-    tileEl: null,
+    tileEl: createTile(remoteId, { isLocal: false }),
+    data,
     unsubs: [],
-    pendingCandidates: [],
-    lastSeenMs: Date.now(),
+    state: "connecting",
   };
   peers.set(remoteId, peerEntry);
+  syncPeerTile(peerEntry, data);
 
-  localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
+  const video = screenStream?.getVideoTracks()[0] ?? localStream.getVideoTracks()[0];
+  const audio = screenStream && screenAudioMixCtx ? mixedTrack : localStream.getAudioTracks()[0];
+  if (video) pc.addTrack(video, localStream);
+  else pc.addTransceiver("video", { direction: "sendrecv" });
+  if (audio) pc.addTrack(audio, localStream);
+  else pc.addTransceiver("audio", { direction: "sendrecv" });
+  updateVideoLimits();
 
   pc.ontrack = (event) => {
     event.streams[0].getTracks().forEach((track) => {
@@ -943,158 +1011,24 @@ async function connectToPeer(remoteId) {
         peerEntry.stream.addTrack(track);
       }
     });
-    if (!peerEntry.tileEl) {
-      peerEntry.tileEl = createTile(remoteId, { isLocal: false });
-      const videoEl = peerEntry.tileEl.querySelector("video");
-      videoEl.srcObject = peerEntry.stream;
-      // Playback runs through the Web Audio gain graph (see
-      // ensureTileAudioGraph) so the per-tile Volume slider works - keep the
-      // <video> element itself muted or its audio would play twice.
+    const videoEl = peerEntry.tileEl.querySelector("video");
+    if (!videoEl.srcObject) {
       videoEl.muted = true;
+      videoEl.srcObject = peerEntry.stream;
     }
-    setTileStreamVisible(peerEntry.tileEl, true);
+    syncPeerTile(peerEntry, peerEntry.data);
 
     if (event.track.kind === "audio") {
       ensureTileAudioGraph(peerEntry.tileEl, peerEntry.stream);
     }
   };
 
-  let disconnectedTimer = null;
-
-  pc.oniceconnectionstatechange = () => {
-    const state = pc.iceConnectionState;
-
-    if (state === "failed" || state === "closed") {
-      console.warn("ICE connection lost:", remoteId, state);
-      disconnectPeer(remoteId);
-      return;
-    }
-
-    if (state === "disconnected") {
-      clearTimeout(disconnectedTimer);
-
-      // Give WebRTC a few seconds to recover before removing the user.
-      disconnectedTimer = setTimeout(() => {
-        if (pc.iceConnectionState === "disconnected") {
-          console.warn("Peer stayed disconnected:", remoteId);
-          disconnectPeer(remoteId);
-        }
-      }, 8000);
-    }
-
-    if (state === "connected" || state === "completed") {
-      clearTimeout(disconnectedTimer);
-      disconnectedTimer = null;
-    }
-  };
-
-  const pid = pairId(myPeerId, remoteId);
-  const signalRef = doc(collection(roomRef, "signals"), pid);
-  const offerCandidates = collection(signalRef, "offerCandidates");
-  const answerCandidates = collection(signalRef, "answerCandidates");
-  const amOfferer = myPeerId < remoteId;
-
-  try {
-    if (amOfferer) {
-      pc.onicecandidate = (event) => {
-        if (event.candidate) {
-          addDoc(offerCandidates, event.candidate.toJSON()).catch((err) =>
-            console.error("Failed to send ICE candidate:", err)
-          );
-        }
-      };
-
-      const offerDescription = await pc.createOffer();
-      await pc.setLocalDescription(offerDescription);
-      await setDoc(
-        signalRef,
-        {
-          offer: { sdp: offerDescription.sdp, type: offerDescription.type },
-          from: myPeerId,
-        },
-        { merge: true }
-      );
-
-      peerEntry.unsubs.push(
-        onSnapshot(
-          signalRef,
-          async (snap) => {
-            const data = snap.data();
-            if (!pc.currentRemoteDescription && data?.answer) {
-              await pc.setRemoteDescription(new RTCSessionDescription(data.answer));
-              await flushPendingCandidates(peerEntry);
-            }
-          },
-          (err) => {
-            console.error("Signal listener error:", err);
-            showToast("Signaling connection dropped for a participant.");
-          }
-        )
-      );
-
-      peerEntry.unsubs.push(
-        onSnapshot(
-          answerCandidates,
-          (snap) => {
-            snap.docChanges().forEach((change) => {
-              if (change.type === "added") {
-                addIceCandidateSafe(peerEntry, change.doc.data());
-              }
-            });
-          },
-          (err) => console.error("Answer-candidate listener error:", err)
-        )
-      );
-    } else {
-      pc.onicecandidate = (event) => {
-        if (event.candidate) {
-          addDoc(answerCandidates, event.candidate.toJSON()).catch((err) =>
-            console.error("Failed to send ICE candidate:", err)
-          );
-        }
-      };
-
-      peerEntry.unsubs.push(
-        onSnapshot(
-          signalRef,
-          async (snap) => {
-            const data = snap.data();
-            if (!data?.offer || pc.currentRemoteDescription) return;
-            await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
-            await flushPendingCandidates(peerEntry);
-
-            const answerDescription = await pc.createAnswer();
-            await pc.setLocalDescription(answerDescription);
-            await updateDoc(signalRef, {
-              answer: { type: answerDescription.type, sdp: answerDescription.sdp },
-            });
-          },
-          (err) => {
-            console.error("Signal listener error:", err);
-            showToast("Signaling connection dropped for a participant.");
-          }
-        )
-      );
-
-      peerEntry.unsubs.push(
-        onSnapshot(
-          offerCandidates,
-          (snap) => {
-            snap.docChanges().forEach((change) => {
-              if (change.type === "added") {
-                addIceCandidateSafe(peerEntry, change.doc.data());
-              }
-            });
-          },
-          (err) => console.error("Offer-candidate listener error:", err)
-        )
-      );
-    }
-  } catch (err) {
-    console.error("Failed to connect to peer", remoteId, err);
-    showToast("Couldn't connect to a participant. They may need to rejoin.");
-    disconnectPeer(remoteId);
-  }
+  const signalRef = pairRef(remoteId, data.session);
+  peerEntry.unsubs.push(signalPair(pc, signalRef, myPeerId < remoteId, state => {
+    peerEntry.state = state;
+    setQuality(peerEntry.tileEl, ["failed", "disconnected"].includes(state) ? "retry" : "pending");
+    if (state === "connected") adaptVideo(peerEntry, peers.size + 1, !!screenStream);
+  }));
 }
 
 function disconnectPeer(remoteId) {
@@ -1105,10 +1039,10 @@ function disconnectPeer(remoteId) {
   peerEntry.pc.close();
   removeTile(peerEntry.tileEl);
   peers.delete(remoteId);
+  if (unsubPeers) updateVideoLimits();
 
   // Best-effort cleanup of the signaling doc for this pair.
-  const pid = pairId(myPeerId, remoteId);
-  deleteDoc(doc(collection(roomRef, "signals"), pid)).catch((err) =>
+  deleteDoc(pairRef(remoteId, peerEntry.data.session)).catch((err) =>
     console.warn("Signal doc cleanup failed (non-critical):", err)
   );
 }
@@ -1120,7 +1054,7 @@ function disconnectPeer(remoteId) {
 async function setupMedia() {
   if (!navigator.mediaDevices?.getUserMedia) {
     showToast(
-      "This browser can't access the camera/mic here - try HTTPS or a different browser."
+      "Kamera dan mikrofon tidak tersedia. Gunakan HTTPS atau peramban lain."
     );
     return;
   }
@@ -1132,6 +1066,7 @@ async function setupMedia() {
     attachMicRecovery(localStream.getAudioTracks()[0]);
 
     localTile = createTile(myPeerId, { isLocal: true });
+    watchVoice(localTile, getAudioMixContext(), localStream);
     localTile.querySelector("video").srcObject = localStream;
     setTileStreamVisible(localTile, true);
     updateLocalVideoMirror();
@@ -1139,14 +1074,15 @@ async function setupMedia() {
     callButton.disabled = false;
     answerButton.disabled = false;
     webcamButton.classList.add("active");
+    updateControls();
 
     await updateFlipCameraVisibility();
   } catch (err) {
     console.error("Could not access camera/microphone:", err);
     showToast(
       err.name === "NotAllowedError"
-        ? "Camera/microphone permission was denied. Enable it in your browser settings and try again."
-        : "Camera and microphone access is required to start a call."
+        ? "Izinkan akses kamera dan mikrofon di pengaturan peramban, lalu coba lagi."
+        : "Panggilan memerlukan akses kamera dan mikrofon."
     );
   }
 }
@@ -1155,7 +1091,7 @@ copyLink.onclick = async () => {
   const currentId = callInput.value.trim();
 
   if (!currentId) {
-    showToast("There's no call ID to copy yet - start or join a call first.", "info");
+    showToast("Mulai atau ikuti panggilan untuk menyalin tautan.", "info");
     return;
   }
 
@@ -1163,6 +1099,7 @@ copyLink.onclick = async () => {
     const link = `${window.location.origin}${window.location.pathname}?call=${currentId}`;
     await navigator.clipboard.writeText(link);
 
+    showToast("Tautan panggilan disalin.", "info", 2000);
     const icon = copyLink.querySelector("i");
     const originalClass = icon.className;
     icon.className = "fa-solid fa-check";
@@ -1171,16 +1108,25 @@ copyLink.onclick = async () => {
     }, 1500);
   } catch (err) {
     console.error("Failed to copy call link to clipboard:", err);
-    showToast("Couldn't copy the link - your browser may be blocking clipboard access.");
+    showToast("Tautan gagal disalin. Periksa izin papan klip.");
   }
 };
 
+function updateControls() {
+  webcamButton.title = localStream && camEnabled ? "Matikan kamera" : "Nyalakan kamera";
+  micButton.title = micEnabled ? "Bisukan mikrofon" : "Aktifkan mikrofon";
+  for (const control of [webcamButton, micButton]) control.setAttribute("aria-label", control.title);
+}
+
 webcamButton.onclick = async () => {
   if (!localStream) {
-    await setupMedia();
+    webcamButton.disabled = true;
+    try { await setupMedia(); } finally { webcamButton.disabled = false; }
     return;
   }
   camEnabled = !camEnabled;
+  updateControls();
+  publishPresence();
   localStream.getVideoTracks().forEach((track) => (track.enabled = camEnabled));
   webcamButton.classList.toggle("off", !camEnabled);
   webcamButton.classList.toggle("active", camEnabled);
@@ -1193,194 +1139,165 @@ webcamButton.onclick = async () => {
   }
 };
 
-function startPresenceHeartbeat() {
-  stopPresenceHeartbeat();
-
-  const touchPresence = async () => {
-    if (!inCall || !peersColRef) return;
-
-    try {
-      await updateDoc(doc(peersColRef, myPeerId), {
-        lastSeenAt: serverTimestamp(),
-        micEnabled,
-      });
-    } catch (err) {
-      console.warn("Presence heartbeat failed:", err);
-    }
+function memberData() {
+  return {
+    session: sessionId,
+    displayName: displayName.value.trim(),
+    lastSeenAt: serverTimestamp(),
+    micEnabled, camEnabled,
+    sharingScreen: !!screenStream,
+    sharingScreenAudio: screenStream?.getAudioTracks().some(t => t.readyState === "live") ?? false,
   };
+}
 
-  touchPresence();
-  presenceHeartbeatTimer = setInterval(
-    touchPresence,
-    PRESENCE_HEARTBEAT_MS
-  );
+function removeMember(room, uid) {
+  return updateDoc(room, "changed", uid, new FieldPath("members", uid), deleteField());
+}
+
+function publishPresence() {
+  if (!inCall) return;
+  // Patch existing fields so a delayed heartbeat cannot recreate a removed seat.
+  const args = ["changed", myPeerId];
+  for (const [key, value] of Object.entries(memberData())) {
+    if (key !== "session") args.push(new FieldPath("members", myPeerId, key), value);
+  }
+  updateDoc(roomRef, ...args).catch(error => console.warn("Presence update failed", error));
 }
 
 function stopPresenceHeartbeat() {
-  if (presenceHeartbeatTimer) {
-    clearInterval(presenceHeartbeatTimer);
-    presenceHeartbeatTimer = null;
-  }
+  clearInterval(presenceHeartbeatTimer);
+  presenceHeartbeatTimer = null;
 }
 
-function startPresenceCleanup() {
-  stopPresenceCleanup();
-
-  const checkStalePeers = () => {
-    if (!inCall) return;
-
-    const now = Date.now();
-
-    for (const [peerId, peerEntry] of peers) {
-      if (
-        peerEntry.lastSeenMs &&
-        now - peerEntry.lastSeenMs > PRESENCE_TIMEOUT_MS
-      ) {
-        console.warn("Removing stale peer:", peerId);
-        disconnectPeer(peerId);
-      }
-    }
-  };
-
-  presenceCleanupTimer = setInterval(
-    checkStalePeers,
-    PRESENCE_HEARTBEAT_MS
-  );
+// Firestore validates the timeout against request.time. A fast local clock
+// can trigger an early check but cannot force an active guest out.
+function oldestExpired(members, now) {
+  return Object.keys(members)
+    .filter(uid => uid !== myPeerId && now - members[uid].lastSeenAt?.toMillis() > PRESENCE_TIMEOUT_MS)
+    .sort((a, b) => members[a].lastSeenAt.toMillis() - members[b].lastSeenAt.toMillis())[0];
 }
 
-function stopPresenceCleanup() {
-  if (presenceCleanupTimer) {
-    clearInterval(presenceCleanupTimer);
-    presenceCleanupTimer = null;
-  }
-}
-
-function updatePeerPresence(peerId, data) {
-  const peerEntry = peers.get(peerId);
-  if (!peerEntry) return;
-
-  const timestamp = data?.lastSeenAt;
-
-  if (timestamp?.toMillis) {
-    peerEntry.lastSeenMs = timestamp.toMillis();
-  } else if (typeof timestamp === "number") {
-    peerEntry.lastSeenMs = timestamp;
-  }
-}
-
-async function joinRoom() {
-  peersColRef = collection(roomRef, "peers");
-  const myPeerRef = doc(peersColRef, myPeerId);
-
-  try {
-    await setDoc(myPeerRef, {
-      joinedAt: serverTimestamp(),
-      lastSeenAt: serverTimestamp(),
-      micEnabled,
-      sharingScreen: false,
-      sharingScreenAudio: false,
+async function reserveSeat(room) {
+  let checkClock = true;
+  for (let attempt = 0; attempt <= MAX_PEERS; attempt++) {
+    const result = await runTransaction(firestore, async tx => {
+      const snapshot = await tx.get(room);
+      const members = snapshot.data()?.members;
+      if (!members) return { status: "missing" };
+      const expired = checkClock && oldestExpired(members, Date.now());
+      if (expired) return { expired };
+      if (!members[myPeerId] && Object.keys(members).length >= MAX_PEERS) return { status: "full" };
+      tx.update(room, "changed", myPeerId, new FieldPath("members", myPeerId), memberData());
+      return { status: "joined" };
     });
-  } catch (err) {
-    console.error("Failed to register in room:", err);
-    showToast("Couldn't join the call - check your connection and try again.");
-    return;
-  }
-
-  const knownRemotePeers = new Set();
-
-  unsubPeers = onSnapshot(
-    peersColRef,
-    (snapshot) => {
-      snapshot.docChanges().forEach((change) => {
-        const peerId = change.doc.id;
-        if (peerId === myPeerId) return;
-
-        if (change.type === "added") {
-          if (knownRemotePeers.has(peerId)) return;
-          knownRemotePeers.add(peerId);
-          connectToPeer(peerId);
-        } else if (change.type === "modified") {
-          const data = change.doc.data();
-          updatePeerPresence(peerId, data);
-          const peerEntry = peers.get(peerId);
-          if (peerEntry?.tileEl) {
-            setTileMicState(peerEntry.tileEl, data.micEnabled !== false);
-            setTileScreenShareState(
-              peerEntry.tileEl,
-              !!data.sharingScreen,
-              !!data.sharingScreenAudio
-            );
-          }
-        } else if (change.type === "removed") {
-          knownRemotePeers.delete(peerId);
-          disconnectPeer(peerId);
-        }
-      });
-    },
-    (err) => {
-      console.error("Room listener error:", err);
-      showToast("Lost the connection to the call - try rejoining.");
+    if (result.status) return result.status;
+    try {
+      await removeMember(room, result.expired);
+    } catch (error) {
+      if (error.code !== "permission-denied") throw error;
+      // A fresh heartbeat won the race. Retry without relying on the local clock.
+      checkClock = false;
     }
-  );
-
-  setInCallState();
-  startPresenceHeartbeat();
-  startPresenceCleanup();
-
-  await requestWakeLock();
-  startBackgroundAudioKeepAlive();
+  }
+  return "full";
 }
 
-callButton.onclick = async () => {
-  if (!localStream) await setupMedia();
-  if (!localStream) return;
-
-  try {
-    roomId = doc(collection(firestore, "rooms")).id;
-    callInput.value = roomId;
-    callInput.readOnly = true;
-
-    roomRef = doc(firestore, "rooms", roomId);
-    await setDoc(roomRef, { createdAt: serverTimestamp(), hostPeerId: myPeerId });
-
-    await joinRoom();
-  } catch (err) {
-    console.error("Failed to start call:", err);
-    showToast("Couldn't start the call. Please try again.");
-    callInput.readOnly = false;
-  }
-};
-
-answerButton.onclick = async () => {
-  const id = callInput.value.trim();
-  if (!id) {
-    showToast("Paste a call ID to join.", "info");
+function syncRoom(snapshot) {
+  const members = snapshot.data({ serverTimestamps: "estimate" })?.members ?? {};
+  if (members[myPeerId]?.session !== sessionId) {
+    if (!snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites && inCall) {
+      hangupButton.click();
+      showToast("Sesi berakhir. Silakan bergabung kembali.");
+    }
     return;
   }
-  if (!localStream) await setupMedia();
-  if (!localStream) return;
+  for (const [uid, entry] of peers) {
+    if (members[uid]?.session !== entry.data.session) disconnectPeer(uid);
+  }
+  for (const [uid, data] of Object.entries(members)) {
+    if (uid === myPeerId) continue;
+    const entry = peers.get(uid);
+    if (!entry) connectToPeer(uid, data);
+    else if (!entry.data.lastSeenAt?.isEqual(data.lastSeenAt)) {
+      entry.data = data;
+      syncPeerTile(entry, data);
+    }
+  }
+  // Only one live member performs cleanup, using a committed server timestamp.
+  if (snapshot.metadata.hasPendingWrites || snapshot.metadata.fromCache) return;
+  const now = members[myPeerId].lastSeenAt.toMillis();
+  const expired = oldestExpired(members, now);
+  const leader = Object.keys(members).filter(uid =>
+    now - members[uid].lastSeenAt.toMillis() <= PRESENCE_TIMEOUT_MS).sort()[0];
+  if (expired && leader === myPeerId) removeMember(roomRef, expired).catch(console.warn);
+}
 
-  try {
-    const ref = doc(firestore, "rooms", id);
-    const snapshot = await getDoc(ref);
-    if (!snapshot.exists()) {
-      showToast("Call not found. Check the call ID and try again.");
+async function joinRoom(create) {
+  if (create) {
+    await setDoc(roomRef, {
+      createdAt: serverTimestamp(), changed: myPeerId, members: { [myPeerId]: memberData() },
+    });
+    callInput.value = roomRef.id;
+  } else {
+    const result = await reserveSeat(roomRef);
+    if (result !== "joined") {
+      showToast(result === "full"
+        ? `Ruang penuh (${MAX_PEERS}/${MAX_PEERS} peserta). Coba lagi setelah ada yang keluar.`
+        : "Panggilan tidak ditemukan. Periksa ID dan coba lagi.", "info", 6500);
       return;
     }
-
-    roomId = id;
-    roomRef = ref;
-    callInput.readOnly = true;
-
-    await joinRoom();
-  } catch (err) {
-    console.error("Failed to join call:", err);
-    showToast("Couldn't join that call. Please try again.");
   }
-};
+  setInCallState();
+  unsubPeers = onSnapshot(roomRef, { includeMetadataChanges: true }, syncRoom, error => {
+    console.warn("Room listener stopped", error);
+    hangupButton.click();
+    showToast("Koneksi terputus. Silakan bergabung kembali.");
+  });
+  presenceHeartbeatTimer = setInterval(publishPresence, PRESENCE_HEARTBEAT_MS);
+  await requestWakeLock();
+  if (inCall) startBackgroundAudioKeepAlive();
+}
 
+async function enterCall(create) {
+  const id = callInput.value.trim();
+  if (!create && !id) {
+    showToast("Masukkan ID panggilan untuk bergabung.", "info");
+    return;
+  }
+  if (!localStream || inCall || callInput.readOnly) return;
+  callButton.disabled = answerButton.disabled = true;
+  displayName.disabled = true;
+  callInput.readOnly = true;
+  try {
+    if (await configureRelay(servers) === false) {
+      showToast("Relai TURN tidak tersedia. Mencoba koneksi langsung.", "info");
+    }
+    roomRef = create ? doc(collection(firestore, "rooms")) : doc(firestore, "rooms", id);
+    const user = auth.currentUser ?? (await signInAnonymously(auth)).user;
+    myPeerId = user.uid;
+    localTile.dataset.peerId = myPeerId;
+    sessionId = crypto.randomUUID();
+    await joinRoom(create);
+  } catch (err) {
+    console.error("Room admission failed:", err);
+    if (err.code?.startsWith("auth/")) {
+      showToast("Gagal masuk sebagai tamu. Periksa koneksi dan pengaturan Firebase Authentication.");
+    } else showToast(create ? "Panggilan gagal dimulai. Silakan coba lagi." : "Gagal bergabung. Silakan coba lagi.");
+  } finally {
+    if (!inCall) {
+      roomRef = null;
+      displayName.disabled = false;
+      callInput.readOnly = false;
+      callButton.disabled = answerButton.disabled = false;
+    }
+  }
+}
+
+callButton.onclick = () => enterCall(true);
+answerButton.onclick = () => enterCall(false);
 function setInCallState() {
   inCall = true;
+  startCallDisplay();
   hangupButton.disabled = false;
   callButton.disabled = true;
   answerButton.disabled = true;
@@ -1389,23 +1306,18 @@ function setInCallState() {
 }
 
 micButton.onclick = () => {
-    if (!localStream) {
-    showToast("Turn on your camera first.", "info");
+  if (!localStream) {
+    showToast("Nyalakan kamera terlebih dahulu.", "info");
     return;
   }
-  
-  if (!localStream) return;
 
   micEnabled = !micEnabled;
+  updateControls();
   localStream.getAudioTracks().forEach((track) => (track.enabled = micEnabled));
   micButton.classList.toggle("off", !micEnabled);
   setTileMicState(localTile, micEnabled);
 
-  if (inCall && peersColRef) {
-    updateDoc(doc(peersColRef, myPeerId), { micEnabled }).catch((err) =>
-      console.warn("Failed to broadcast mic state (non-critical):", err)
-    );
-  }
+  publishPresence();
 };
 
 async function updateFlipCameraVisibility() {
@@ -1494,7 +1406,7 @@ flipcamButton.onclick = async () => {
     currentFacingMode = newFacingMode;
     updateLocalVideoMirror();
     flipErrorCount = 0;
-    showToast("Camera flipped successfully", "info");
+    showToast("Kamera berhasil diganti.", "info");
     
   } catch (err) {
     console.error("Error flipping camera, attempting rollback:", err);
@@ -1526,7 +1438,7 @@ flipcamButton.onclick = async () => {
       console.error("Failed to recover previous camera track:", rollbackErr);
     }
 
-    showToast("Could not switch camera.", "error"); // Changed from alert() for better UI
+    showToast("Kamera gagal diganti.", "error"); // Changed from alert() for better UI
   } finally {
     isFlipping = false;
     flipcamButton.disabled = false;
@@ -1540,25 +1452,25 @@ flipcamButton.onclick = async () => {
 if (isMobileUA()) {
   sharescreenButton.disabled = true;
   sharescreenButton.classList.add("unsupported");
-  sharescreenButton.title =
-    "Screen sharing isn't supported by mobile browsers yet - use a desktop browser (Chrome, Edge, or Firefox) to share your screen.";
+  sharescreenButton.ariaLabel = sharescreenButton.title =
+    "Gunakan peramban komputer untuk berbagi layar.";
 } else if (!isDisplayCaptureSupported()) {
   sharescreenButton.disabled = true;
   sharescreenButton.classList.add("unsupported");
-  sharescreenButton.title = "Screen sharing isn't supported in this browser.";
+  sharescreenButton.ariaLabel = sharescreenButton.title = "Peramban ini tidak mendukung berbagi layar.";
 }
 
 sharescreenButton.onclick = async () => {
   if (sharescreenButton.disabled) return;
 
   if (!localStream) {
-    showToast("Turn on your camera first.", "info");
+    showToast("Nyalakan kamera terlebih dahulu.", "info");
     return;
   }
 
   if (!screenStream) {
     if (!isDisplayCaptureSupported()) {
-      showToast("Screen sharing isn't supported in this browser.");
+      showToast("Peramban ini tidak mendukung berbagi layar.");
       return;
     }
     try {
@@ -1572,11 +1484,11 @@ sharescreenButton.onclick = async () => {
       if (err.name === "NotAllowedError") {
         showToast(
           isMobileUA()
-            ? "Screen sharing isn't supported on mobile browsers yet."
-            : "Screen share permission was denied."
+            ? "Gunakan komputer untuk berbagi layar."
+            : "Izin berbagi layar ditolak."
         );
       } else {
-        showToast("Couldn't start screen sharing: " + (err.message || err.name));
+        showToast("Gagal memulai berbagi layar.");
       }
       return;
     }
@@ -1614,9 +1526,9 @@ sharescreenButton.onclick = async () => {
       updateLocalVideoMirror();
       flipcamButton.disabled = true;
       sharescreenButton.classList.add("active");
-      sharescreenButton.title = screenAudioTrack
-        ? "Sharing screen with audio - click to stop"
-        : "Sharing screen - click to stop";
+      sharescreenButton.ariaLabel = sharescreenButton.title = screenAudioTrack
+        ? "Berhenti berbagi layar dan audio"
+        : "Berhenti berbagi layar";
       screenTrack.onended = () => stopScreenShare();
       // Only the video track ending means "the user actually stopped
       // sharing". The audio track can end on its own - e.g. switching
@@ -1628,15 +1540,10 @@ sharescreenButton.onclick = async () => {
       }
 
       setTileScreenShareState(localTile, true, !!screenAudioTrack);
-      if (inCall && peersColRef) {
-        updateDoc(doc(peersColRef, myPeerId), {
-          sharingScreen: true,
-          sharingScreenAudio: !!screenAudioTrack,
-        }).catch((err) => console.warn("Failed to broadcast screen-share state:", err));
-      }
+      publishPresence();
     } catch (err) {
       console.error("Error wiring up screen share:", err);
-      showToast("Screen share started but couldn't reach every participant.");
+      showToast("Sebagian peserta belum dapat melihat layar Anda.");
     }
   } else {
     stopScreenShare();
@@ -1651,7 +1558,7 @@ function revertScreenShareToMicOnly() {
   if (!screenStream) return;
  
   console.warn("Screen-share audio ended (likely a device change) - continuing video-only.");
-  showToast("Screen share audio stopped (audio device changed) - video keeps sharing.", "info");
+  showToast("Audio layar terputus. Layar tetap dibagikan.", "info");
  
   if (screenAudioMixCtx) {
     screenAudioMixCtx.close().catch(() => {});
@@ -1668,13 +1575,9 @@ function revertScreenShareToMicOnly() {
     }
   });
  
-  sharescreenButton.title = "Sharing screen - click to stop";
+  sharescreenButton.ariaLabel = sharescreenButton.title = "Berhenti berbagi layar";
   setTileScreenShareState(localTile, true, false);
-  if (inCall && peersColRef) {
-    updateDoc(doc(peersColRef, myPeerId), { sharingScreenAudio: false }).catch((err) =>
-      console.warn("Failed to broadcast screen-share audio state:", err)
-    );
-  }
+  publishPresence();
 }
  
 function stopScreenShare() {
@@ -1712,46 +1615,47 @@ function stopScreenShare() {
   }
 
   sharescreenButton.classList.remove("active");
-  sharescreenButton.title = "Share screen";
+  sharescreenButton.ariaLabel = sharescreenButton.title = "Bagikan layar";
 
   if (localTile) setTileScreenShareState(localTile, false, false);
-  if (inCall && peersColRef) {
-    updateDoc(doc(peersColRef, myPeerId), {
-      sharingScreen: false,
-      sharingScreenAudio: false,
-    });
-  }
+  publishPresence();
 }
 
 /* =========================================================================
-   6. Hang up / cleanup
+   6. Keluar dari panggilan / cleanup
    ========================================================================= */
 
 hangupButton.onclick = async () => {
+  clearInterval(callClock);
+  clearInterval(linkTimer);
+  elapsed.hidden = true;
+  screenAudioMixCtx?.close().catch(() => {});
+  screenAudioMixCtx = mixedTrack = null;
   stopPresenceHeartbeat();
-  stopPresenceCleanup();
-  Array.from(peers.keys()).forEach((peerId) => disconnectPeer(peerId));
 
   if (unsubPeers) {
     unsubPeers();
     unsubPeers = null;
   }
-  if (roomRef && peersColRef) {
-    deleteDoc(doc(peersColRef, myPeerId)).catch((err) =>
+  if (inCall && roomRef) {
+    removeMember(roomRef, myPeerId).catch((err) =>
       console.warn("Failed to remove self from room (non-critical):", err)
     );
   }
 
+  Array.from(peers.keys()).forEach((peerId) => disconnectPeer(peerId));
   localStream?.getTracks().forEach((track) => track.stop());
   screenStream?.getTracks().forEach((track) => track.stop());
   localStream = null;
   screenStream = null;
   micEnabled = true;
+  currentFacingMode = "user";
+  flipcamButton.disabled = false;
   camEnabled = true;
-  roomId = null;
+  updateControls();
   roomRef = null;
-  peersColRef = null;
   inCall = false;
+  myPeerId = crypto.randomUUID();
   nextTileNumber = 2;
 
   removeTile(localTile);
@@ -1759,24 +1663,26 @@ hangupButton.onclick = async () => {
   callGrid.classList.remove("has-focus");
 
   callInput.value = "";
+  displayName.disabled = false;
   callInput.readOnly = false;
-  callButton.disabled = false;
-  answerButton.disabled = false;
+  callButton.disabled = true;
+  answerButton.disabled = true;
   hangupButton.disabled = true;
   copyLink.disabled = true;
   webcamButton.classList.remove("active", "off");
   micButton.classList.remove("off");
   sharescreenButton.classList.remove("active");
-  sharescreenButton.title = "Share screen";
+  sharescreenButton.ariaLabel = sharescreenButton.title = "Bagikan layar";
   updateParticipantCount();
   stopBackgroundAudioKeepAlive();
+  audioMixContext?.close().catch(() => {});
+  audioMixContext = null;
 };
 
 window.addEventListener("beforeunload", () => {
   stopPresenceHeartbeat();
-  stopPresenceCleanup();
-  if (inCall && peersColRef) {
-    deleteDoc(doc(peersColRef, myPeerId)).catch(() => {});
+  if (inCall && roomRef) {
+    removeMember(roomRef, myPeerId).catch(() => {});
   }
 });
 

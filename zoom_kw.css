@@ -1132,3 +1132,89 @@ body.intro-active {
         grid-row: 1;
     }
 }
+
+/* Call identity and live feedback */
+.call-setup #displayName {
+    box-sizing: border-box;
+    width: 148px;
+    min-width: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--color-line);
+    border-radius: 10px;
+    background: var(--color-panel);
+    color: var(--color-text);
+    font: 13px Inter, sans-serif;
+}
+
+#displayName:disabled { display: none; }
+#displayName:focus-visible { outline: 2px solid var(--color-accent); }
+#elapsed {
+    font-variant-numeric: tabular-nums;
+    color: var(--color-text-soft);
+    border-left: 1px solid var(--color-line-hover);
+    padding-left: 8px;
+}
+
+.participant-tile .avatar {
+    background: hsl(var(--hue) 38% 22%);
+    color: hsl(var(--hue) 75% 83%);
+}
+
+.participant-tile.focused { outline-color: var(--color-text-muted); }
+.participant-tile.speaking {
+    outline: 3px solid var(--color-accent);
+    outline-offset: -3px;
+}
+.participant-tile:focus-visible {
+    box-shadow: inset 0 0 0 5px var(--color-text-white);
+    outline-color: var(--color-text-white);
+}
+.tile-tag { max-width: calc(100% - 28px); box-sizing: border-box; }
+.person-name {
+    min-width: 0;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    overflow: hidden;
+}
+.quality {
+    display: inline-block;
+    flex: none;
+    width: 12px;
+    height: 12px;
+    color: var(--color-text-muted);
+    background: currentColor;
+    clip-path: polygon(0 100%,0 65%,22% 65%,22% 100%,38% 100%,38% 35%,60% 35%,60% 100%,77% 100%,77% 0,100% 0,100% 100%);
+}
+.quality[data-level="good"] { color: var(--color-accent); }
+.quality[data-level="fair"] { color: #f2c66d; }
+.quality:is([data-level="poor"], [data-level="retry"]) { color: var(--color-danger); }
+@container (max-width: 210px) or (max-height: 150px) {
+    .tile-tag { max-width: calc(100% - 8px); gap: 4px; }
+}
+@container (max-width: 115px) {
+    .tile-tag { gap: 2px; }
+    .mic-icon, .quality { width: 10px; font-size: 10px; }
+}
+
+@media (max-width: 850px) {
+    .call-setup { flex: 1; min-width: 0; gap: 5px; }
+    .call-setup #displayName, .call-setup #callInput {
+        min-width: 0;
+        flex: 1;
+        padding-inline: 8px;
+    }
+    .setup-btn { flex-shrink: 0; }
+    .stage-meta { font-size: 12px; gap: 5px; }
+}
+@media (max-width: 640px) and (orientation: portrait) {
+    .stage-header { flex-direction: column; align-items: stretch; }
+    .stage-title { flex-direction: row; align-items: center; justify-content: space-between; }
+    .stage-title h1 { font-size: 16px; }
+    .call-setup { width: 100%; }
+}
+@media (max-width: 380px) {
+    .stage-title { flex-direction: column; align-items: flex-start; }
+    .setup-btn { width: 33px; height: 38px; }
+    .call-setup #displayName, .call-setup #callInput { font-size: 12px; padding-inline: 4px; }
+}
+.help-modal-panel { overflow-y: auto; max-height: 85dvh; }

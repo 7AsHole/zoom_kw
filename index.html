@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="id">
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -14,7 +14,7 @@
             <span class="intro-zoom">ZOOM</span>
             <span class="intro-kw">KW</span>
         </div>
-        <p class="intro-tag">Video call, disederhanakan.</p>
+        <p class="intro-tag">Panggilan video yang sederhana.</p>
      </div>
 
      <!-- User-visible feedback for errors that used to fail silently -->
@@ -25,18 +25,18 @@
         <div class="help-modal-backdrop" data-close></div>
         <div class="help-modal-panel" role="dialog" aria-modal="true" aria-labelledby="helpModalTitle">
             <div class="help-modal-header">
-                <h2 id="helpModalTitle">How this works</h2>
-                <button class="help-modal-close" type="button" data-close aria-label="Close help">
+                <h2 id="helpModalTitle">Panduan panggilan</h2>
+                <button class="help-modal-close" type="button" data-close aria-label="Tutup panduan">
                     <i class="fa-solid fa-xmark"></i>
                 </button>
             </div>
             <ol class="help-steps">
-                <li><strong>Turn on your camera &amp; mic</strong> — tap the camera icon in the bottom bar and allow access.</li>
-                <li><strong>Start or join a call</strong> — tap the phone icon to start a new call, or paste a Call ID and tap the checkmark to join one.</li>
-                <li><strong>Share the call</strong> — tap the link icon to copy an invite link for others.</li>
-                <li><strong>Tap a tile to focus it</strong> — tap any participant's video to make it big; tap it again to go back to the grid.</li>
-                <li><strong>Zoom your own view</strong> — the magnifying glass on your own tile zooms your camera or screen share in and out. Only you can control it.</li>
-                <li><strong>Bottom bar</strong> — mute, camera on/off, flip camera (phones with two cameras), share screen (desktop only), and hang up.</li>
+                <li>Isi nama Anda, lalu ketuk ikon kamera dan izinkan akses kamera serta mikrofon.</li>
+                <li>Ketuk ikon telepon untuk memulai panggilan. Untuk bergabung, masukkan ID panggilan lalu ketuk tanda centang.</li>
+                <li>Ketuk ikon tautan untuk menyalin undangan. Satu panggilan menampung hingga 9 peserta.</li>
+                <li>Ketuk video untuk memperbesar. Ketuk lagi untuk kembali. Gunakan menu tiga titik untuk mengatur ukuran dan volume.</li>
+                <li>Bingkai hijau menandai pembicara. Garis sinyal hijau berarti koneksi baik, kuning kurang stabil, dan merah buruk atau terputus.</li>
+                <li>Gunakan tombol bawah untuk mengatur mikrofon, kamera, berbagi layar, atau keluar.</li>
             </ol>
         </div>
      </div>
@@ -47,24 +47,26 @@
             <div class="stage-header">
                 <div class="stage-title">
                     <div class="stage-title-row">
-                        <h1>Call</h1>
-                        <button id="helpButton" class="help-btn" type="button" title="How to use this" aria-label="How to use this call">?</button>
+                        <h1>Panggilan</h1>
+                        <button id="helpButton" class="help-btn" type="button" title="Buka panduan" aria-label="Panduan panggilan">?</button>
                     </div>
                     <div class="stage-meta">
                         <span class="liveDot" id="liveDot"></span>
-                        <span class="activeUser" id="activeUser">Belum dimulai &middot; 0 peserta</span>
+                        <span class="activeUser" id="activeUser">Belum dimulai &middot; 0/9 peserta</span>
+                        <span id="elapsed" title="Durasi sejak Anda bergabung" hidden></span>
                     </div>
                 </div>
 
                 <div class="call-setup" id="callSetup">
-                    <input id="callInput" type="text" placeholder="Paste a call ID to join…" autocomplete="off" />
-                    <button id="copyLink" class="setup-btn" title="Copy call link" aria-label="Copy call link" disabled>
+                    <input id="displayName" type="text" placeholder="Nama Anda" aria-label="Nama Anda" maxlength="28" autocomplete="nickname" />
+                    <input id="callInput" aria-label="ID panggilan" type="text" placeholder="ID panggilan" autocomplete="off" />
+                    <button id="copyLink" class="setup-btn" title="Salin tautan panggilan" aria-label="Salin tautan panggilan" disabled>
                         <i class="fa-solid fa-link"></i>
                     </button>
-                    <button id="callButton" class="setup-btn" title="Start a new call" aria-label="Start a new call" disabled>
+                    <button id="callButton" class="setup-btn" title="Mulai panggilan" aria-label="Mulai panggilan" disabled>
                         <i class="fa-solid fa-phone"></i>
                     </button>
-                    <button id="answerButton" class="setup-btn" title="Join with call ID" aria-label="Join with call ID" disabled>
+                    <button id="answerButton" class="setup-btn" title="Gabung dengan ID" aria-label="Gabung dengan ID" disabled>
                         <i class="fa-solid fa-check"></i>
                     </button>
                 </div>
@@ -79,19 +81,19 @@
 
     <footer class="player-bar">
         <div class="footer-controls">
-            <button id="micButton" class="ctrl-btn" title="Mute microphone" aria-label="Mute microphone">
+            <button id="micButton" class="ctrl-btn" title="Bisukan mikrofon" aria-label="Bisukan mikrofon">
                 <i class="fa-solid fa-microphone"></i>
             </button>
-            <button id="webcamButton" class="ctrl-btn" title="Turn on camera" aria-label="Turn on camera">
+            <button id="webcamButton" class="ctrl-btn" title="Nyalakan kamera" aria-label="Nyalakan kamera">
                 <i class="fa-solid fa-video"></i>
             </button>
-            <button id="flipcamButton" class="ctrl-btn" title="Flip camera">
+            <button id="flipcamButton" class="ctrl-btn" title="Ganti kamera">
                 <i class="fa-solid fa-camera-rotate"></i>
             </button>
-            <button id="sharescreenButton" class="ctrl-btn" title="Share screen" aria-label="Share screen">
+            <button id="sharescreenButton" class="ctrl-btn" title="Bagikan layar" aria-label="Bagikan layar">
                 <i class="fa-solid fa-display"></i>
             </button>
-            <button id="hangupButton" class="ctrl-btn danger" title="Hang up" aria-label="Hang up" disabled>
+            <button id="hangupButton" class="ctrl-btn danger" title="Keluar dari panggilan" aria-label="Keluar dari panggilan" disabled>
                 <i class="fa-solid fa-phone-slash"></i>
             </button>
         </div>

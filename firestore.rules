@@ -1,0 +1,56 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function guest() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'anonymous';
+    }
+
+    match /rooms/{roomId} {
+      function validMember(m) {
+        return m.keys().hasOnly(['session', 'displayName', 'lastSeenAt',
+          'camEnabled', 'micEnabled', 'sharingScreen', 'sharingScreenAudio'])
+          && m.session is string && m.session.matches('[a-f0-9-]{36}')
+          && m.displayName is string && m.displayName.size() <= 28
+          && m.lastSeenAt == request.time
+          && m.camEnabled is bool && m.micEnabled is bool
+          && m.sharingScreen is bool && m.sharingScreenAudio is bool;
+      }
+
+      function validChange() {
+        let next = request.resource.data;
+        let old = resource.data.members;
+        let key = next.changed;
+        return next.diff(resource.data).affectedKeys().hasOnly(['members', 'changed'])
+          && next.members is map && next.members.size() <= 9
+          && next.members.diff(old).affectedKeys().hasOnly([key])
+          && ((key == request.auth.uid && key in next.members
+                && validMember(next.members[key]))
+            || (!(key in next.members) && key in old
+                && (key == request.auth.uid
+                  || old[key].lastSeenAt + duration.value(45, 's') <= request.time)));
+      }
+
+      allow get: if guest();
+      allow create: if guest()
+        && request.resource.data.keys().hasOnly(['createdAt', 'members', 'changed'])
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.changed == request.auth.uid
+        && request.resource.data.members.keys().hasOnly([request.auth.uid])
+        && validMember(request.resource.data.members[request.auth.uid]);
+      allow update: if guest() && validChange();
+
+      match /links/{first}/to/{second}/sessions/{session} {
+        function inPair() {
+          let members = get(/databases/$(database)/documents/rooms/$(roomId)).data.members;
+          return first != second && request.auth.uid in [first, second]
+            && first in members && second in members
+            && session == members[first].session + '_' + members[second].session;
+        }
+        allow get, create, update: if guest() && inPair();
+        allow delete: if guest() && request.auth.uid in [first, second];
+      }
+    }
+  }
+}
+
