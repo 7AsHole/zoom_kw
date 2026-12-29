@@ -936,79 +936,92 @@ body.intro-active {
 }
 /* ---------- Responsive: phone / narrow window ---------- */
 
-@media (max-width: 720px) {
-    .container {
-        flex-direction: column;
-        height: auto;
-        min-height: 100vh;
-    }
+.participant-tile {
+    min-height: 0;
+    min-width: 0;
+    container-type: size;
+}
 
-    .konten-utama {
-        border-right: none;
-        min-height: 100vh;
-    }
+.participant-tile:focus-visible, .participant-tile.focused {
+    outline: 2px solid var(--color-accent);
+    outline-offset: -3px;
+}
 
-    .stage-header {
-        padding: 16px 16px;
-        gap: 12px;
-    }
+.avatar.local {
+    background: var(--color-accent-surface);
+    color: var(--color-accent);
+}
 
-    .call-setup #callInput {
-        width: 150px;
-        max-width: 50vw;
-    }
+.call-grid .participant-tile .avatar {
+    width: min(96px, 46cqmin);
+    height: min(96px, 46cqmin);
+    font-size: clamp(13px, 15cqmin, 30px);
+}
 
-    .call-stage {
-        padding: 0 16px 120px;
-    }
-    
+.participant-tile:not(.has-stream) .zoom-btn {
+    display: none;
+}
 
-    /* On small screens, never go past 2 columns so tiles stay legible */
-    .call-grid[data-count="0"],
-    .call-grid[data-count="1"] {
-        grid-template-columns: 1fr;
-        grid-template-rows: 1fr;
-    }
-
-    .call-grid[data-count="2"],
-    .call-grid[data-count="3"],
-    .call-grid[data-count="4"] {
-        grid-template-columns: repeat(2, 1fr);
-        grid-template-rows: repeat(2, 1fr);
-    }
-
-    .call-grid[data-count="5"],
-    .call-grid[data-count="6"],
-    .call-grid[data-count="7"],
-    .call-grid[data-count="8"],
-    .call-grid[data-count="9"] {
-        grid-template-columns: repeat(2, 1fr);
-        grid-template-rows: repeat(3, 1fr);
-        max-height: none;
-        overflow-y: auto;
-    }
-
-    .call-stage {
-        align-items: stretch;
-        justify-content: stretch;
-        min-height: 0;
-    }
-
-    .call-grid.has-focus {
-        width: 100%;
-        height: calc(100dvh - 230px);
-        min-height: 260px;
-        max-height: 520px;
-
-        grid-template-columns: minmax(0, 1fr) minmax(90px, 125px);
-        gap: 8px;
-
-        overflow: hidden;
+@container (max-width: 210px) or (max-height: 150px) {
+    .tile-tag {
+        bottom: 4px;
+        left: 4px;
+        gap: 4px;
+        padding: 3px 5px;
+        font-size: 11px;
+        white-space: nowrap;
     }
 }
 
+@container (max-height: 100px) {
+    .participant-tile .avatar { visibility: hidden; }
+}
+
+.call-grid.has-focus:is([data-count="6"], [data-count="7"], [data-count="8"], [data-count="9"]) {
+    grid-template-columns: 3fr 1fr 1fr;
+    grid-template-rows: repeat(4, minmax(0, 1fr));
+}
+
+.call-grid.has-focus:is([data-count="6"], [data-count="7"], [data-count="8"], [data-count="9"]) .participant-tile:not(.focused) {
+    grid-column: auto;
+}
+
+@media (max-width: 720px) {
+    .container, .konten-utama {
+        height: 100dvh;
+        min-height: 0;
+    }
+
+    .stage-header { padding: 12px; gap: 10px; }
+    .call-setup { flex: 1; min-width: 0; }
+    .call-setup #callInput { min-width: 0; flex: 1; width: 120px; }
+    .call-stage { padding: 0 8px calc(82px + env(safe-area-inset-bottom)); }
+    .call-grid { gap: 6px; max-height: none; }
+    .call-grid[data-count="2"]:not(.has-focus) {
+        grid-template-columns: 1fr;
+        grid-template-rows: repeat(2, 1fr);
+    }
+    .call-grid:is([data-count="5"], [data-count="6"]):not(.has-focus) {
+        grid-template-columns: repeat(2, 1fr);
+        grid-template-rows: repeat(3, 1fr);
+    }
+
+    .call-grid.has-focus[data-count] {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        grid-template-rows: 1fr 18%;
+    }
+    .call-grid.has-focus:is([data-count="6"], [data-count="7"], [data-count="8"], [data-count="9"]) {
+        grid-template-rows: 1fr repeat(2, 18%);
+    }
+    .call-grid.has-focus[data-count] .participant-tile.focused {
+        grid-column: 1 / -1;
+        grid-row: 1;
+    }
+    .call-grid.has-focus[data-count] .participant-tile:not(.focused) {
+        grid-column: auto;
+    }
     .participant-tile {
-        min-height: 130px;
+        border-radius: 10px;
     }
 
     .avatar {
@@ -1056,7 +1069,10 @@ body.intro-active {
     }
 
 
-@media (max-width: 420px) {
+}
+
+@media (max-width: 540px) {
+    .call-setup { width: 100%; }
     .stage-header {
         flex-direction: column;
         align-items: flex-start;
@@ -1078,5 +1094,41 @@ body.intro-active {
         width: 34px;
         height: 34px;
         font-size: 13px;
+    }
+}
+@media (max-width: 720px) {
+    .call-grid.has-focus[data-count="2"] { grid-template-columns: 1fr; }
+    .call-grid.has-focus[data-count="3"] { grid-template-columns: repeat(2, 1fr); }
+    .call-grid.has-focus[data-count="4"] { grid-template-columns: repeat(3, 1fr); }
+}
+
+@media (max-height: 500px) and (orientation: landscape) {
+    .stage-header { padding: 4px 12px; flex-direction: row; flex-wrap: nowrap; }
+    .call-setup { flex: 1; min-width: 0; justify-content: flex-end; }
+    .call-setup #callInput { min-width: 0; }
+    .call-stage { padding: 0 8px calc(58px + env(safe-area-inset-bottom)); }
+    .call-grid, .call-grid.has-focus { gap: 4px; }
+    .player-bar { padding: 4px 8px calc(4px + env(safe-area-inset-bottom)); }
+    .footer-controls { height: 46px; gap: 8px; }
+    .ctrl-btn { width: 36px; height: 36px; }
+}
+
+@container (max-height: 100px) or (max-width: 100px) {
+    .zoom-btn { top: 3px; right: 3px; }
+    .tile-menu-btn { top: 3px; left: 3px; }
+    .tile-tag { gap: 2px; padding: 2px 3px; font-size: 10px; }
+}
+@media (max-width: 720px) and (orientation: landscape) {
+    .call-grid.has-focus:is([data-count="6"], [data-count="7"], [data-count="8"], [data-count="9"]) {
+        grid-template-columns: 2fr 1fr 1fr;
+        grid-template-rows: repeat(4, minmax(0, 1fr));
+    }
+    .call-grid.has-focus[data-count] .participant-tile.focused {
+        grid-column: 1;
+        grid-row: 1 / -1;
+    }
+    .call-grid.has-focus:is([data-count="2"], [data-count="3"], [data-count="4"], [data-count="5"]) .participant-tile.focused {
+        grid-column: 1 / -1;
+        grid-row: 1;
     }
 }

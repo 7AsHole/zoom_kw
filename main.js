@@ -68,6 +68,7 @@ const helpModal = document.getElementById("helpModal");
 const peerNumbers = new Map();
 let nextPeerNumber = 2; // "User 1" is always local
 
+// to update the peerNumbers dict and return the peer id value
 function getPeerNumber(peerId) {
   if (peerId === myPeerId) return 1;
   if (!peerNumbers.has(peerId)) {
@@ -76,7 +77,7 @@ function getPeerNumber(peerId) {
   return peerNumbers.get(peerId);
 }
 
-// Automatically pin/focus a tile across the grid
+// remove all focused on participoant tile and add only one focus on the grid and tile  
 function pinTile(tile) {
   if (!tile || participantTotal() < 2) return;
 
@@ -88,13 +89,12 @@ function pinTile(tile) {
   callGrid.classList.add("has-focus");
 }
 
-// Focus the latest active screen share tile, or clear focus if none remain
+// a loop for checkin if tile a shrescreen then focus the latest sharescreen and if not reset tile focus and grid
 function focusLatestScreenShare() {
   const screenTiles = Array.from(callGrid.querySelectorAll(".participant-tile"))
     .filter((t) => t.dataset.sharingScreen === "true" || t.dataset.isScreen === "true");
 
   if (screenTiles.length > 0) {
-    // Priority goes to the latest screen share
     const latestTile = screenTiles[screenTiles.length - 1];
     pinTile(latestTile);
   } else {
@@ -105,9 +105,9 @@ function focusLatestScreenShare() {
   }
 }
 
+//  a function to show error message by create elemnt in html for 4.5s
 function showToast(message, type = "error", timeoutMs = 4500) {
   if (!toastContainer) {
-    // Absolute last resort if the container is somehow missing.
     console[type === "error" ? "error" : "log"](message);
     return;
   }
@@ -131,17 +131,16 @@ function showToast(message, type = "error", timeoutMs = 4500) {
     setTimeout(() => toast.remove(), 300);
   }, timeoutMs);
 }
-
+// check if device mobile or not
 function isMobileUA() {
   return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 }
-
+// check if device support audio and video hardware
 function isDisplayCaptureSupported() {
   return !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
 }
 
-// Catch anything that slips through an un-caught promise anywhere in the
-// app instead of failing silently.
+// catch any error past .catch() by access tab browser in the background
 window.addEventListener("unhandledrejection", (event) => {
   console.error("Unhandled error:", event.reason);
   const message =
@@ -150,13 +149,13 @@ window.addEventListener("unhandledrejection", (event) => {
   showToast(message);
 });
 
-// Play the "ZOOM KW" intro once, then reveal the call page underneath.
+// a function to decide duration of the intro and remove it after run once
 if (introSplash) {
   document.body.classList.add("intro-active");
   const prefersReducedMotion = window.matchMedia(
     "(prefers-reduced-motion: reduce)"
   ).matches;
-  const introHoldMs = prefersReducedMotion ? 150 : 2100;
+  const introHoldMs = prefersReducedMotion ? 500 : 2100;
 
   setTimeout(() => {
     introSplash.classList.add("hide");
@@ -201,7 +200,7 @@ let roomRef = null;
 let peersColRef = null;
 let unsubPeers = null;
 let localTile = null;
-let nextTileNumber = 1; // "User 1" is always the local tile
+let nextTileNumber = 2; // "User 1" is always the local tile
 let currentFacingMode = 'user';
 
 // remotePeerId -> { pc, stream, tileEl, unsubs: [], pendingCandidates: [] }
@@ -813,6 +812,15 @@ function createTile(peerId, { isLocal }) {
   const tile = document.createElement("div");
   tile.className = "participant-tile";
   tile.dataset.peerId = peerId;
+  tile.tabIndex = 0;
+  tile.setAttribute("aria-label", label);
+  tile.addEventListener("keydown", (event) => {
+    if (event.target !== tile || event.repeat) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      toggleFocusTile(tile);
+    }
+  });
   tile.dataset.sharingScreen = "false";
   tile.dataset.sharingScreenAudio = "false";
 
@@ -1744,7 +1752,7 @@ hangupButton.onclick = async () => {
   roomRef = null;
   peersColRef = null;
   inCall = false;
-  nextTileNumber = 1;
+  nextTileNumber = 2;
 
   removeTile(localTile);
   localTile = null;
