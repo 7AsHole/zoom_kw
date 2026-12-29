@@ -25,7 +25,7 @@ const firebaseConfig = {
   projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
   storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
   messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
-  appId: import.meta.env.VITE_FIREBASE_APP_ID,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID?.trim().split(/\s+/, 1)[0],
   measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID,
 };
 
@@ -63,7 +63,6 @@ const sharescreenButton = document.getElementById("sharescreenButton");
 const copyLink = document.getElementById("copyLink");
 const liveDot = document.getElementById("liveDot");
 const activeUser = document.getElementById("activeUser");
-const introSplash = document.getElementById("introSplash");
 const callGrid = document.getElementById("callGrid");
 const flipcamButton = document.getElementById("flipcamButton");
 const toastContainer = document.getElementById("toastContainer");
@@ -210,25 +209,6 @@ window.addEventListener("unhandledrejection", (event) => {
   showToast("Terjadi kesalahan. Silakan coba lagi.");
 });
 
-// a function to decide duration of the intro and remove it after run once
-if (introSplash) {
-  document.body.classList.add("intro-active");
-  const prefersReducedMotion = window.matchMedia(
-    "(prefers-reduced-motion: reduce)"
-  ).matches;
-  const introHoldMs = prefersReducedMotion ? 500 : 2100;
-
-  setTimeout(() => {
-    introSplash.classList.add("hide");
-    document.body.classList.remove("intro-active");
-    introSplash.addEventListener(
-      "transitionend",
-      () => introSplash.remove(),
-      { once: true }
-    );
-  }, introHoldMs);
-}
-
 // --- Step-by-step help modal (the grey "?" beside "Call") ---------------
 if (helpButton && helpModal) {
   const openHelp = () => {
@@ -253,8 +233,8 @@ if (prefillCallId) callInput.value = prefillCallId;
 
 let localStream = null;
 let screenStream = null;
-let micEnabled = true;
-let camEnabled = true;
+let micEnabled = false;
+let camEnabled = false;
 let inCall = false;
 let sessionId;
 let roomRef = null;
@@ -423,7 +403,8 @@ function mixAudioStreams(micStream, screenAudioTrack) {
 function attachMicRecovery(track) {
   if (!track) return;
   track.addEventListener("ended", async () => {
-    if (!localStream || !inCall) return; // call already ended - nothing to recover
+    const original = localStream;
+    if (!original?.getTracks().includes(track)) return; // call already ended - nothing to recover
 
     console.warn("Mic track ended (likely a device change) - reconnecting.");
     showToast("Menyambungkan mikrofon baru…", "info");
@@ -431,6 +412,7 @@ function attachMicRecovery(track) {
     try {
       const freshStream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const freshTrack = freshStream.getAudioTracks()[0];
+      if (original !== localStream) return freshTrack?.stop();
       if (!freshTrack) return;
 
       freshTrack.enabled = micEnabled; // keep whatever mute state the user had set
@@ -450,7 +432,7 @@ function attachMicRecovery(track) {
         : freshTrack;
 
       Array.from(peers.values()).forEach(({ pc }) => {
-        const audioSender = pc.getSenders().find((s) => s.track && s.track.kind === "audio");
+        const audioSender = senderFor(pc, "audio");
         if (audioSender) {
           audioSender.replaceTrack(outgoingTrack).catch((err) =>
             console.error("Failed to restore mic for a peer:", err)
@@ -997,20 +979,31 @@ function connectToPeer(remoteId, data) {
   peers.set(remoteId, peerEntry);
   syncPeerTile(peerEntry, data);
 
-  const video = screenStream?.getVideoTracks()[0] ?? localStream.getVideoTracks()[0];
-  const audio = screenStream && screenAudioMixCtx ? mixedTrack : localStream.getAudioTracks()[0];
-  if (video) pc.addTrack(video, localStream);
-  else pc.addTransceiver("video", { direction: "sendrecv" });
-  if (audio) pc.addTrack(audio, localStream);
-  else pc.addTransceiver("audio", { direction: "sendrecv" });
+  const offerer = myPeerId < remoteId;
+  function outgoing(kind) {
+    if (kind === "video") return screenStream?.getVideoTracks()[0] ?? localStream.getVideoTracks()[0];
+    return screenStream && screenAudioMixCtx ? mixedTrack : localStream.getAudioTracks()[0];
+  }
+
+  // Only the offerer creates transceivers. The answerer must reuse the
+  // transceivers created by setRemoteDescription, even with both devices off.
+  if (offerer) {
+    for (const kind of ["video", "audio"]) {
+      pc.addTransceiver(outgoing(kind) ?? kind, { direction: "sendrecv", streams: [localStream] });
+    }
+  }
+  async function prepareAnswer() {
+    if (peers.get(remoteId) !== peerEntry) return;
+    await Promise.all(pc.getTransceivers().map(async transceiver => {
+      transceiver.direction = "sendrecv";
+      const track = outgoing(transceiver.receiver.track.kind) ?? null;
+      if (track !== transceiver.sender.track) await transceiver.sender.replaceTrack(track);
+    }));
+  }
   updateVideoLimits();
 
   pc.ontrack = (event) => {
-    event.streams[0].getTracks().forEach((track) => {
-      if (!peerEntry.stream.getTracks().includes(track)) {
-        peerEntry.stream.addTrack(track);
-      }
-    });
+    if (!peerEntry.stream.getTracks().includes(event.track)) peerEntry.stream.addTrack(event.track);
     const videoEl = peerEntry.tileEl.querySelector("video");
     if (!videoEl.srcObject) {
       videoEl.muted = true;
@@ -1024,7 +1017,7 @@ function connectToPeer(remoteId, data) {
   };
 
   const signalRef = pairRef(remoteId, data.session);
-  peerEntry.unsubs.push(signalPair(pc, signalRef, myPeerId < remoteId, state => {
+  peerEntry.unsubs.push(signalPair(pc, signalRef, offerer, prepareAnswer, state => {
     peerEntry.state = state;
     setQuality(peerEntry.tileEl, ["failed", "disconnected"].includes(state) ? "retry" : "pending");
     if (state === "connected") adaptVideo(peerEntry, peers.size + 1, !!screenStream);
@@ -1051,39 +1044,80 @@ function disconnectPeer(remoteId) {
    4. Media setup
    ========================================================================= */
 
-async function setupMedia() {
-  if (!navigator.mediaDevices?.getUserMedia) {
-    showToast(
-      "Kamera dan mikrofon tidak tersedia. Gunakan HTTPS atau peramban lain."
-    );
-    return;
-  }
+// A preview needs only an avatar. Media permissions are requested per device.
+function showLobby() {
+  localStream = new MediaStream();
+  localTile = createTile(myPeerId, { isLocal: true });
+  callButton.disabled = answerButton.disabled = false;
+  flipcamButton.style.display = "none";
+  updateControls();
+}
+
+function senderFor(pc, kind) {
+  return pc.getTransceivers().find(t => t.receiver.track.kind === kind)?.sender;
+}
+
+async function toggleDevice(kind) {
+  const video = kind === "video";
+  const button = video ? webcamButton : micButton;
+  const stream = localStream;
+  const name = video ? "kamera" : "mikrofon";
+  const enabled = video ? !camEnabled : !micEnabled;
+  let track = stream.getTracks().find(t => t.kind === kind);
+  button.disabled = true;
   try {
-    localStream = await navigator.mediaDevices.getUserMedia({
-      video: true,
-      audio: true,
-    });
-    attachMicRecovery(localStream.getAudioTracks()[0]);
-
-    localTile = createTile(myPeerId, { isLocal: true });
-    watchVoice(localTile, getAudioMixContext(), localStream);
-    localTile.querySelector("video").srcObject = localStream;
-    setTileStreamVisible(localTile, true);
-    updateLocalVideoMirror();
-
-    callButton.disabled = false;
-    answerButton.disabled = false;
-    webcamButton.classList.add("active");
+    if (!track || track.readyState === "ended") {
+      if (track) stream.removeTrack(track);
+      if (!navigator.mediaDevices?.getUserMedia) {
+        showToast("Perangkat tidak tersedia. Gunakan HTTPS atau peramban lain.");
+        return;
+      }
+      const capture = await navigator.mediaDevices.getUserMedia({ [kind]: true });
+      if (stream !== localStream) {
+        capture.getTracks().forEach(t => t.stop());
+        return;
+      }
+      track = capture.getTracks()[0];
+      stream.addTrack(track);
+      if (video) {
+        if (!screenStream) localTile.querySelector("video").srcObject = stream;
+        updateLocalVideoMirror();
+        updateFlipCameraVisibility();
+      } else {
+        attachMicRecovery(track);
+        watchVoice(localTile, getAudioMixContext(), stream);
+      }
+      let outgoing = track;
+      if (!video && screenAudioMixCtx) {
+        screenAudioMixCtx.close().catch(() => {});
+        outgoing = mixAudioStreams(stream, screenStream.getAudioTracks()[0]);
+      }
+      if (!video || !screenStream) {
+        for (const { pc } of peers.values()) {
+          senderFor(pc, kind)?.replaceTrack(outgoing).catch(error => {
+            console.warn("Media update failed", error);
+            showToast("Sebagian peserta belum menerima " + name + " Anda.");
+          });
+        }
+      }
+    }
+    track.enabled = enabled;
+    if (video) {
+      camEnabled = enabled;
+      if (!screenStream) setTileStreamVisible(localTile, enabled);
+    } else {
+      micEnabled = enabled;
+    }
     updateControls();
-
-    await updateFlipCameraVisibility();
-  } catch (err) {
-    console.error("Could not access camera/microphone:", err);
-    showToast(
-      err.name === "NotAllowedError"
-        ? "Izinkan akses kamera dan mikrofon di pengaturan peramban, lalu coba lagi."
-        : "Panggilan memerlukan akses kamera dan mikrofon."
-    );
+    publishPresence();
+  } catch (error) {
+    if (stream !== localStream) return;
+    console.warn("Device unavailable", error);
+    showToast(error.name === "NotAllowedError"
+      ? "Izinkan akses " + name + " di pengaturan peramban. Anda tetap bisa bergabung."
+      : "Gagal menyalakan " + name + ". Anda tetap bisa bergabung.");
+  } finally {
+    if (stream === localStream) button.disabled = false;
   }
 }
 
@@ -1113,31 +1147,19 @@ copyLink.onclick = async () => {
 };
 
 function updateControls() {
+  setTileMicState(localTile, micEnabled);
+  micButton.classList.toggle("off", !micEnabled);
+  webcamButton.classList.toggle("off", !camEnabled);
+  webcamButton.classList.toggle("active", camEnabled);
+  webcamButton.querySelector("i").className = camEnabled ? "fa-solid fa-video" : "fa-solid fa-video-slash";
+  micButton.querySelector("i").className = micEnabled ? "fa-solid fa-microphone" : "fa-solid fa-microphone-slash";
   webcamButton.title = localStream && camEnabled ? "Matikan kamera" : "Nyalakan kamera";
   micButton.title = micEnabled ? "Bisukan mikrofon" : "Aktifkan mikrofon";
   for (const control of [webcamButton, micButton]) control.setAttribute("aria-label", control.title);
 }
 
-webcamButton.onclick = async () => {
-  if (!localStream) {
-    webcamButton.disabled = true;
-    try { await setupMedia(); } finally { webcamButton.disabled = false; }
-    return;
-  }
-  camEnabled = !camEnabled;
-  updateControls();
-  publishPresence();
-  localStream.getVideoTracks().forEach((track) => (track.enabled = camEnabled));
-  webcamButton.classList.toggle("off", !camEnabled);
-  webcamButton.classList.toggle("active", camEnabled);
-
-  // While screen sharing, the local tile is showing the screen, not the
-  // camera - toggling the (currently unused) camera track shouldn't hide
-  // that preview or make it look like the share stopped.
-  if (!screenStream) {
-    setTileStreamVisible(localTile, camEnabled);
-  }
-};
+webcamButton.onclick = () => toggleDevice("video");
+micButton.onclick = () => toggleDevice("audio");
 
 function memberData() {
   return {
@@ -1264,7 +1286,8 @@ async function enterCall(create) {
     showToast("Masukkan ID panggilan untuk bergabung.", "info");
     return;
   }
-  if (!localStream || inCall || callInput.readOnly) return;
+  if (inCall || callInput.readOnly) return;
+  getAudioMixContext();
   callButton.disabled = answerButton.disabled = true;
   displayName.disabled = true;
   callInput.readOnly = true;
@@ -1281,7 +1304,12 @@ async function enterCall(create) {
   } catch (err) {
     console.error("Room admission failed:", err);
     if (err.code?.startsWith("auth/")) {
-      showToast("Gagal masuk sebagai tamu. Periksa koneksi dan pengaturan Firebase Authentication.");
+      const reason = {
+        "auth/operation-not-allowed": "Login anonim belum diaktifkan di Firebase.",
+        "auth/network-request-failed": "Periksa koneksi internet dan konfigurasi Firebase.",
+        "auth/too-many-requests": "Terlalu banyak percobaan. Coba lagi nanti.",
+      }[err.code] ?? "Periksa pengaturan Firebase Authentication.";
+      showToast(`Gagal masuk sebagai tamu. ${reason} (${err.code})`, "error", 8000);
     } else showToast(create ? "Panggilan gagal dimulai. Silakan coba lagi." : "Gagal bergabung. Silakan coba lagi.");
   } finally {
     if (!inCall) {
@@ -1305,23 +1333,8 @@ function setInCallState() {
   updateParticipantCount();
 }
 
-micButton.onclick = () => {
-  if (!localStream) {
-    showToast("Nyalakan kamera terlebih dahulu.", "info");
-    return;
-  }
-
-  micEnabled = !micEnabled;
-  updateControls();
-  localStream.getAudioTracks().forEach((track) => (track.enabled = micEnabled));
-  micButton.classList.toggle("off", !micEnabled);
-  setTileMicState(localTile, micEnabled);
-
-  publishPresence();
-};
-
 async function updateFlipCameraVisibility() {
-  if (!navigator.mediaDevices?.enumerateDevices) {
+  if (!localStream?.getVideoTracks().length || !navigator.mediaDevices?.enumerateDevices) {
     flipcamButton.style.display = "none";
     return;
   }
@@ -1463,21 +1476,22 @@ if (isMobileUA()) {
 sharescreenButton.onclick = async () => {
   if (sharescreenButton.disabled) return;
 
-  if (!localStream) {
-    showToast("Nyalakan kamera terlebih dahulu.", "info");
-    return;
-  }
-
   if (!screenStream) {
     if (!isDisplayCaptureSupported()) {
       showToast("Peramban ini tidak mendukung berbagi layar.");
       return;
     }
     try {
-      screenStream = await navigator.mediaDevices.getDisplayMedia({
+      const startingStream = localStream;
+      const capture = await navigator.mediaDevices.getDisplayMedia({
         video: true,
         audio: true,
       });
+      if (startingStream !== localStream) {
+        capture.getTracks().forEach(track => track.stop());
+        return;
+      }
+      screenStream = capture;
     } catch (err) {
       console.error("Screen share failed:", err);
       screenStream = null;
@@ -1508,14 +1522,14 @@ sharescreenButton.onclick = async () => {
 
       Array.from(peers.values()).forEach(({ pc }) => {
         // Replace Video Track
-        const videoSender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
+        const videoSender = senderFor(pc, "video");
         if (videoSender) {
           videoSender.replaceTrack(screenTrack);
         }
 
         // Replace Audio Track with Mixed Track (if screen audio was included)
         if (screenAudioTrack) {
-          const audioSender = pc.getSenders().find((s) => s.track && s.track.kind === "audio");
+          const audioSender = senderFor(pc, "audio");
           if (audioSender && outgoingAudioTrack) {
             audioSender.replaceTrack(outgoingAudioTrack);
           }
@@ -1567,9 +1581,9 @@ function revertScreenShareToMicOnly() {
  
   const micTrack = localStream?.getAudioTracks()[0];
   Array.from(peers.values()).forEach(({ pc }) => {
-    const audioSender = pc.getSenders().find((s) => s.track && s.track.kind === "audio");
-    if (audioSender && micTrack) {
-      audioSender.replaceTrack(micTrack).catch((err) =>
+    const audioSender = senderFor(pc, "audio");
+    if (audioSender) {
+      audioSender.replaceTrack(micTrack ?? null).catch((err) =>
         console.error("Failed to fall back to mic-only audio for a peer:", err)
       );
     }
@@ -1598,14 +1612,14 @@ function stopScreenShare() {
     const micTrack = localStream.getAudioTracks()[0];
 
     Array.from(peers.values()).forEach(({ pc }) => {
-      const videoSender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
-      if (videoSender && camTrack) {
-        videoSender.replaceTrack(camTrack);
+      const videoSender = senderFor(pc, "video");
+      if (videoSender) {
+        videoSender.replaceTrack(camTrack ?? null);
       }
       // Restore original mic track
-      const audioSender = pc.getSenders().find((s) => s.track && s.track.kind === "audio");
-      if (audioSender && micTrack) {
-        audioSender.replaceTrack(micTrack);
+      const audioSender = senderFor(pc, "audio");
+      if (audioSender) {
+        audioSender.replaceTrack(micTrack ?? null);
       }
     });
 
@@ -1648,11 +1662,10 @@ hangupButton.onclick = async () => {
   screenStream?.getTracks().forEach((track) => track.stop());
   localStream = null;
   screenStream = null;
-  micEnabled = true;
+  micEnabled = false;
   currentFacingMode = "user";
   flipcamButton.disabled = false;
-  camEnabled = true;
-  updateControls();
+  camEnabled = false;
   roomRef = null;
   inCall = false;
   myPeerId = crypto.randomUUID();
@@ -1677,6 +1690,8 @@ hangupButton.onclick = async () => {
   stopBackgroundAudioKeepAlive();
   audioMixContext?.close().catch(() => {});
   audioMixContext = null;
+  micButton.disabled = webcamButton.disabled = false;
+  showLobby();
 };
 
 window.addEventListener("beforeunload", () => {
@@ -1691,3 +1706,4 @@ navigator.mediaDevices?.addEventListener("devicechange", () => {
     updateFlipCameraVisibility();
   }
 });
+showLobby();

@@ -41,6 +41,10 @@ test("connection status measures recent losses and recovers after congestion", a
   assert.equal(await measureLink(entry), "good");
   assert.equal(entry.congested, false);
   assert.equal(await measureLink(entry), "poor");
+  entry.data = { micEnabled: false, camEnabled: false, sharingScreen: false };
+  assert.equal(await measureLink(entry), "good");
+  entry.data.sharingScreen = true;
+  assert.equal(await measureLink(entry), "poor");
   entry.state = "failed";
   assert.equal(await measureLink(entry), "poor");
 });

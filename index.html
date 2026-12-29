@@ -9,14 +9,6 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css">
   </head>
   <body>
-     <div id="introSplash" class="intro-splash" aria-hidden="true">
-        <div class="intro-mark">
-            <span class="intro-zoom">ZOOM</span>
-            <span class="intro-kw">KW</span>
-        </div>
-        <p class="intro-tag">Panggilan video yang sederhana.</p>
-     </div>
-
      <!-- User-visible feedback for errors that used to fail silently -->
      <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
@@ -31,7 +23,7 @@
                 </button>
             </div>
             <ol class="help-steps">
-                <li>Isi nama Anda, lalu ketuk ikon kamera dan izinkan akses kamera serta mikrofon.</li>
+                <li>Isi nama Anda jika ingin. Kamera dan mikrofon awalnya mati. Ketuk masing-masing ikon untuk menyalakannya.</li>
                 <li>Ketuk ikon telepon untuk memulai panggilan. Untuk bergabung, masukkan ID panggilan lalu ketuk tanda centang.</li>
                 <li>Ketuk ikon tautan untuk menyalin undangan. Satu panggilan menampung hingga 9 peserta.</li>
                 <li>Ketuk video untuk memperbesar. Ketuk lagi untuk kembali. Gunakan menu tiga titik untuk mengatur ukuran dan volume.</li>
@@ -64,10 +56,10 @@
                         <i class="fa-solid fa-link"></i>
                     </button>
                     <button id="callButton" class="setup-btn" title="Mulai panggilan" aria-label="Mulai panggilan" disabled>
-                        <i class="fa-solid fa-phone"></i>
+                        <i class="fa-solid fa-phone"></i><span>Mulai</span>
                     </button>
                     <button id="answerButton" class="setup-btn" title="Gabung dengan ID" aria-label="Gabung dengan ID" disabled>
-                        <i class="fa-solid fa-check"></i>
+                        <i class="fa-solid fa-check"></i><span>Gabung</span>
                     </button>
                 </div>
             </div>
@@ -81,7 +73,7 @@
 
     <footer class="player-bar">
         <div class="footer-controls">
-            <button id="micButton" class="ctrl-btn" title="Bisukan mikrofon" aria-label="Bisukan mikrofon">
+            <button id="micButton" class="ctrl-btn" title="Aktifkan mikrofon" aria-label="Aktifkan mikrofon">
                 <i class="fa-solid fa-microphone"></i>
             </button>
             <button id="webcamButton" class="ctrl-btn" title="Nyalakan kamera" aria-label="Nyalakan kamera">

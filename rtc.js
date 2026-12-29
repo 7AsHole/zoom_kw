@@ -46,7 +46,7 @@ async function localSDP(pc, description) {
 
 // Only the lower peer ID offers. Each restart gets a new token so an old
 // answer cannot be applied to a newer negotiation.
-export function signalPair(pc, ref, offerer, onState) {
+export function signalPair(pc, ref, offerer, prepareAnswer, onState) {
   let stopped = false, revision, timer, attempts = 0;
   let chain = Promise.resolve();
   // Slow network interfaces or relays may produce candidates after the
@@ -118,6 +118,7 @@ export function signalPair(pc, ref, offerer, onState) {
         }
       } else if (data.offer && data.revision !== revision) {
         await pc.setRemoteDescription(data.offer);
+        await prepareAnswer();
         applied = 0;
         revision = data.revision;
         await publish(await pc.createAnswer(), revision);
@@ -192,7 +193,8 @@ export async function measureLink(entry) {
   const total = received - previous.received + missing;
   const loss = total > 0 ? missing / total : 0;
   entry.congested = upstreamLoss > 0.04 || rtt > 0.4;
-  if (total <= 0 || rtt > 0.5 || Math.max(loss, upstreamLoss) > 0.08) return "poor";
+  const idle = entry.data?.micEnabled === false && entry.data.camEnabled === false && !entry.data.sharingScreen;
+  if ((!idle && total <= 0) || rtt > 0.5 || Math.max(loss, upstreamLoss) > 0.08) return "poor";
   if (rtt > 0.2 || Math.max(loss, upstreamLoss) > 0.025) return "fair";
   return "good";
 }
